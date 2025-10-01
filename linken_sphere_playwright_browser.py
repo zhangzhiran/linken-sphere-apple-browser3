@@ -1,720 +1,478 @@
 #!/usr/bin/env python3
-"""
-Linken Sphere + Apple Japan Website Browser
-使用 Linken Sphere 指纹保护 + Playwright 自动浏览 Apple 日本官网的脚本
-完全复制 apple_website_browser.py 的浏览逻辑
-"""
-
-import asyncio
-import json
-import logging
-import random
-import time
+import asyncio, json, logging, random, time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import requests
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, Browser, Page, Playwright
 
+# 屏蔽规则回退
 try:
     from blocked_urls import get_blocked_patterns_js, filter_links
 except ImportError:
-    # 如果导入失败，使用内置的屏蔽逻辑
     def get_blocked_patterns_js():
-        return "['search', '/search', '/search/', 'apple.com/jp/search']"
-
+        return "['search','/search','/search/','apple.com/jp/search']"
     def filter_links(links):
-        blocked_patterns = ['search']
-        filtered = []
-        for link in links:
-            url = link.get('url', '') if isinstance(link, dict) else str(link)
-            if not any(pattern in url.lower() for pattern in blocked_patterns):
-                filtered.append(link)
-        return filtered
+        blocked = ['search']
+        out = []
+        for l in links:
+            u = l.get('url','') if isinstance(l,dict) else str(l)
+            if not any(p in u.lower() for p in blocked): out.append(l)
+        return out
 
-# 配置日志
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('linken_sphere_browser_log.txt', encoding='utf-8'),
-        logging.StreamHandler()
-    ]
-)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s', handlers=[logging.FileHandler('linken_sphere_browser_log.txt', encoding='utf-8'), logging.StreamHandler()])
 logger = logging.getLogger(__name__)
 
+
 class LinkenSphereAppleBrowser:
-    """Linken Sphere + Apple Website Browser - 完全复制原始浏览逻辑"""
-
-    def __init__(self, browse_duration=60, major_cycles=3, max_retries=3, retry_delay=5, profile_uuid=None):
-        """
-        初始化浏览器配置 - 与原始文件完全一致
-
-        Args:
-            browse_duration (int): 每个页面的浏览时间（秒）
-            major_cycles (int): 大循环次数，每个大循环包含8次页面访问
-            max_retries (int): 最大重试次数
-            retry_delay (int): 重试间隔时间（秒）
-            profile_uuid (str): 指定的 Linken Sphere 配置文件 UUID
-        """
+    def __init__(self, browse_duration: int = 60, major_cycles: int = 3, max_retries: int = 3, retry_delay: int = 5, profile_uuid: Optional[str] = None, use_existing_session: bool = False, selected_session: Optional[dict] = None, favorites: Optional[List[str]] = None, favorites_output_dir: Optional[str] = None, allow_local_fallback: Optional[bool] = None, bookmarks_folder_name: Optional[str] = None):
         self.browse_duration = browse_duration
         self.major_cycles = major_cycles
         self.minor_cycles_per_major = 8
         self.max_retries = max_retries
         self.retry_delay = retry_delay
-        self.profile_uuid = profile_uuid  # 指定的配置文件UUID
-
-        # Linken Sphere API 配置
-        self.api_host = "127.0.0.1"
-        self.api_port = 36555
+        self.profile_uuid = profile_uuid
+        self.use_existing_session = use_existing_session
+        self.selected_session = selected_session
+        self.favorites_to_apply = [str(u).strip() for u in (favorites or []) if str(u).strip()]
+        self.favorites_output_dir = favorites_output_dir
+        self.favorites_applied: List[str] = []
+        if self.favorites_output_dir: self._persist_favorites_snapshot('assigned', applied=[])
+        self.api_host, self.api_port = "127.0.0.1", 40080
         self.linken_api_url = f"http://{self.api_host}:{self.api_port}"
-
-        # Apple 网站配置 - 与原始文件一致
         self.base_url = "https://www.apple.com/jp/"
-
-        # 浏览器状态
-        self.session_data = None
-        self.available_links = []
-        self.visited_links = set()
+        self.session_data: Dict[str, Any] = {}
+        self.available_links: List[Dict[str, str]] = []
+        self.visited_links: set[str] = set()
         self.current_major_cycle = 0
         self.current_minor_cycle = 0
-
-        # 统计信息 - 与原始文件一致
-        self.retry_stats = {
-            'total_retries': 0,
-            'successful_retries': 0,
-            'failed_operations': 0
-        }
-
-        # GUI 控制信号 (可选)
+        self.retry_stats = {'total_retries': 0, 'successful_retries': 0, 'failed_operations': 0}
+        # 当复用已有会话时，默认不允许本地回退；否则默认允许
+        # 全局禁用回退到本地浏览器（可显式传入 True 放开，但默认严格禁止）
+        self.allow_local_fallback = False if allow_local_fallback is None else bool(allow_local_fallback)
         self.stop_event = None
         self.pause_event = None
         self.thread_info = None
         self.gui_log_callback = None
         self.gui_update_callback = None
-
+        self.allocated_debug_port: Optional[int] = None
+        # 书签批量参数
+        self.bookmarks_folder_name = bookmarks_folder_name
         logger.info("Linken Sphere Apple 浏览器初始化完成")
-    
-    def get_linken_sphere_profiles(self):
-        """获取 Linken Sphere 配置文件列表"""
-        try:
-            response = requests.get(f"{self.linken_api_url}/sessions", timeout=10)
-            response.raise_for_status()
-            profiles = response.json()
-            logger.info(f"获取到 {len(profiles)} 个 Linken Sphere 配置文件")
-            return profiles
-        except Exception as e:
-            logger.error(f"获取 Linken Sphere 配置文件失败: {e}")
-            return []
 
-    def start_linken_sphere_session(self, profile_uuid, debug_port=12345):
-        """启动 Linken Sphere 会话 - 使用发现的可用端口 10002"""
-        try:
-            payload = json.dumps({
-                "uuid": profile_uuid,
-                "headless": False,
-                "debug_port": debug_port
-            }, indent=4)
-
-            headers = {'Content-Type': 'application/json'}
-            response = requests.post(
-                f"{self.linken_api_url}/sessions/start",
-                data=payload,
-                headers=headers,
-                timeout=15
-            )
-
-            if response.status_code == 200:
-                session_data = response.json()
-                logger.info(f"✅ Linken Sphere 会话启动成功")
-                logger.info(f"   调试端口: {session_data.get('debug_port')}")
-                return session_data
-            elif response.status_code == 409:
-                logger.warning("⚠️ 会话已在运行，尝试连接现有会话")
-                # 检查端口 10002 是否可用
-                if self.check_debug_port_available(debug_port):
-                    logger.info(f"✅ 发现端口 {debug_port} 可用，使用现有会话")
-                    return {"debug_port": debug_port, "uuid": profile_uuid}
-                else:
-                    logger.error(f"端口 {debug_port} 不可用")
-                    return None
-            else:
-                logger.error(f"启动会话失败: {response.status_code} - {response.text}")
-                return None
-
-        except Exception as e:
-            logger.error(f"启动 Linken Sphere 会话异常: {e}")
-            return None
-
-    def check_debug_port_available(self, port):
-        """检查调试端口是否可用"""
-        try:
-            response = requests.get(f"http://127.0.0.1:{port}/json", timeout=5)
-            if response.status_code == 200:
-                data = response.json()
-                logger.info(f"端口 {port} 可用，找到 {len(data)} 个标签页")
-                return True
-            return False
-        except:
-            return False
-    
-    async def connect_to_linken_sphere_browser(self, debug_port):
-        """连接到 Linken Sphere 浏览器 - 仅尝试连接，不使用备用方案"""
-        try:
-            playwright = await async_playwright().start()
-
-            # 只尝试连接到 Linken Sphere 调试端口
-            browser = await playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{debug_port}")
-            logger.info(f"✅ 成功连接到 Linken Sphere 浏览器 (端口: {debug_port})")
-            return playwright, browser
-
-        except Exception as e:
-            logger.error(f"❌ 无法连接到 Linken Sphere 浏览器 (端口: {debug_port}): {e}")
-            logger.error("请检查以下设置:")
-            logger.error("1. 确保 Linken Sphere 正在运行")
-            logger.error("2. 确保浏览器会话已启动")
-            logger.error("3. 确保远程调试端口已启用")
-            logger.error("4. 检查 Linken Sphere 中的 API 和调试设置")
-            return None, None
-    
-    async def retry_operation(self, operation_name, operation_func, *args, **kwargs):
-        """
-        重试机制 - 与原始文件完全一致
-
-        Args:
-            operation_name (str): 操作名称
-            operation_func: 要执行的异步函数
-            *args, **kwargs: 传递给函数的参数
-
-        Returns:
-            操作结果，失败时返回None
-        """
-        for attempt in range(self.max_retries):
+    async def retry_operation(self, desc: str, op: Callable[[], Awaitable[Any]], max_retries: Optional[int] = None, retry_delay: Optional[float] = None) -> Optional[Any]:
+        attempts = (max_retries if max_retries is not None else self.max_retries) + 1
+        delay = retry_delay if retry_delay is not None else self.retry_delay
+        for i in range(1, attempts + 1):
             try:
-                self.retry_stats['total_retries'] += 1
-                result = await operation_func(*args, **kwargs)
-                if attempt > 0:
-                    self.retry_stats['successful_retries'] += 1
-                    logger.info(f"✅ {operation_name} - 重试成功 (第 {attempt + 1} 次)")
-                return result
-
+                r = await op();
+                if i > 1: self.retry_stats['successful_retries'] += 1
+                return r
             except Exception as e:
-                if attempt < self.max_retries - 1:
-                    logger.warning(f"⚠️ {operation_name} - 第 {attempt + 1} 次尝试失败: {e}")
-                    logger.info(f"⏳ 等待 {self.retry_delay} 秒后重试...")
-                    await asyncio.sleep(self.retry_delay)
-                else:
-                    logger.error(f"❌ {operation_name} - 所有重试都失败: {e}")
+                self.retry_stats['total_retries'] += 1
+                logger.warning(f"{desc} 失败（{i}/{attempts}）：{e}")
+                if i >= attempts:
                     self.retry_stats['failed_operations'] += 1
-                    return None
+                    logger.error(f"{desc} 最终失败"); return None
+                await asyncio.sleep(delay)
 
-    async def safe_goto(self, page, url, timeout=30000):
-        """
-        安全的页面导航，带重试机制 - 与原始文件完全一致
-
-        Args:
-            page: Playwright 页面对象
-            url (str): 目标URL
-            timeout (int): 超时时间（毫秒）
-
-        Returns:
-            bool: 是否成功导航
-        """
-        async def _goto_operation():
+    async def safe_goto(self, page: Page, url: str, timeout: int = 30000) -> bool:
+        if hasattr(self, 'should_skip_url') and callable(getattr(self, 'should_skip_url')):
+            try:
+                if self.should_skip_url(url):
+                    logger.info(f"⛔ 屏蔽规则命中，跳过导航: {url}")
+                    return False
+            except Exception:
+                pass
+        async def _op():
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
             await page.wait_for_load_state("networkidle", timeout=10000)
             return True
+        return bool(await self.retry_operation(f"导航到 {url}", _op))
 
-        result = await self.retry_operation(f"导航到 {url}", _goto_operation)
-        return result is not None
+    async def safe_eval(self, page: Page, script: str, desc: str) -> Optional[Any]:
+        async def _op(): return await page.evaluate(script)
+        return await self.retry_operation(desc, _op)
 
-    async def safe_evaluate(self, page, script, description="执行脚本"):
-        """
-        安全的页面脚本执行，带重试机制 - 与原始文件完全一致
-
-        Args:
-            page: Playwright 页面对象
-            script (str): 要执行的JavaScript代码
-            description (str): 操作描述
-
-        Returns:
-            脚本执行结果，失败时返回None
-        """
-        async def _evaluate_operation():
-            return await page.evaluate(script)
-
-        return await self.retry_operation(description, _evaluate_operation)
-    
-    async def precise_browse_page(self, page, duration):
-        """
-        精确控制页面浏览时间：滚动阶段 + 等待阶段
-
-        Args:
-            page: Playwright 页面对象
-            duration (int): 总浏览时间（秒）
-        """
-        total_start_time = time.time()
-        logger.info(f"开始精确浏览页面，总时长: {duration}秒")
-
-        # 阶段1: 滚动到底部
-        scroll_start_time = time.time()
-        await self._scroll_to_bottom(page)
-        scroll_end_time = time.time()
-        scroll_duration = scroll_end_time - scroll_start_time
-
-        logger.info(f"滚动阶段完成，耗时: {scroll_duration:.2f}秒")
-
-        # 阶段2: 在底部等待剩余时间
-        elapsed_time = time.time() - total_start_time
-        remaining_time = max(0, duration - elapsed_time)
-
-        if remaining_time > 0:
-            logger.info(f"在页面底部等待剩余时间: {remaining_time:.2f}秒")
-            await asyncio.sleep(remaining_time)
-
-        total_duration = time.time() - total_start_time
-        logger.info(f"页面浏览完成，实际总耗时: {total_duration:.2f}秒")
-
-        return total_duration
-
-    async def _scroll_to_bottom(self, page):
-        """
-        向下滚动直到页面底部（带重试机制）- 与原始文件完全一致
-
-        Args:
-            page: Playwright 页面对象
-
-        Returns:
-            bool: 是否成功滚动到底部
-        """
-        logger.info("开始向下滚动到页面底部")
-
-        scroll_position = 0
-        scroll_count = 0
-        consecutive_failures = 0
-        max_consecutive_failures = 3
-
+    async def _scroll_to_bottom(self, page: Page) -> bool:
+        pos, fails = 0, 0
         while True:
-            # 安全获取页面信息
-            page_info = await self.safe_evaluate(
-                page,
-                """
-                () => ({
-                    scrollHeight: document.body.scrollHeight,
-                    clientHeight: window.innerHeight,
-                    scrollTop: window.pageYOffset
-                })
-                """,
-                "获取页面滚动信息"
-            )
+            if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)():
+                if self.gui_log_callback: self.gui_log_callback("🛑 在滚动阶段收到停止信号")
+                return False
+            info = await self.safe_eval(page, "() => ({h: Math.max(document.body.scrollHeight,document.documentElement.scrollHeight), c: window.innerHeight})", "获取页面滚动信息")
+            if not info or 'h' not in info or 'c' not in info:
+                fails += 1
+                if fails >= 3: return False
+                await asyncio.sleep(2); continue
+            fails = 0
+            max_scroll = max(0, int(info['h']) - int(info['c']))
+            if pos >= max_scroll: return True
+            pos = min(pos + random.randint(100, 250), max_scroll)
+            try: await page.evaluate("(y)=>window.scrollTo({top:y,behavior:'smooth'})", pos)
+            except Exception: pass
+            pause = random.uniform(0.5, 1.5); elapsed = 0.0
+            while elapsed < pause:
+                if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)(): return False
+                s = min(0.2, pause - elapsed); await asyncio.sleep(s); elapsed += s
+            if random.random() < 0.1:
+                read = random.uniform(1.0, 3.0); elapsed = 0.0
+                while elapsed < read:
+                    if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)(): return False
+                    s = min(0.2, read - elapsed); await asyncio.sleep(s); elapsed += s
 
-            if page_info is None:
-                consecutive_failures += 1
-                logger.warning(f"获取页面信息失败，连续失败次数: {consecutive_failures}")
+    async def precise_browse_page(self, page: Page, duration: int) -> float:
+        start = time.time(); await self._scroll_to_bottom(page)
+        remain = max(0, duration - (time.time() - start)); t0 = time.time()
+        while remain > 0:
+            if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)(): break
+            s = min(0.5, remain); await asyncio.sleep(s); remain -= s
+        total = time.time() - start
+        logger.info(f"页面浏览完成，实际总耗时: {total:.2f} 秒"); return total
 
-                if consecutive_failures >= max_consecutive_failures:
-                    logger.error("连续获取页面信息失败，停止滚动")
-                    return False
+    async def get_navigation_links(self, page: Page) -> List[Dict[str, str]]:
+        js = "() => {const out=[];try{const seen=new Set();const push=(ns)=>ns.forEach(a=>{const h=a&&a.href?a.href:'';if(!h||h.includes('#')||!h.includes('apple.com/jp/'))return;if(seen.has(h))return;seen.add(h);out.push({url:h,text:(a.textContent||'').trim()});});push(document.querySelectorAll('nav a,.globalnav a,.ac-gn-link'));push(document.querySelectorAll('.tile a,.product-tile a,.hero a,a[href*=\"/jp/\"]'));return out;}catch(e){return []}}"
+        links = await self.safe_eval(page, js, "获取页面导航链接")
+        if not isinstance(links, list): return []
+        uniq, seen = [], set()
+        for l in links:
+            u = l.get('url') if isinstance(l,dict) else None
+            if not u or u in seen: continue
+            seen.add(u); uniq.append({'url': u, 'text': l.get('text','') if isinstance(l,dict) else ''})
+        links2 = filter_links(uniq)
+        if hasattr(self, 'should_skip_url') and callable(getattr(self, 'should_skip_url')):
+            links2 = [l for l in links2 if not self.should_skip_url(l.get('url',''))]
+        return links2
 
-                await asyncio.sleep(2)  # 等待后重试
-                continue
+    async def refresh_links(self, page: Page) -> bool:
+        if not await self.safe_goto(page, self.base_url): return False
+        self.visited_links.clear()
+        self.available_links = await self.get_navigation_links(page)
+        logger.info(f"重新获取到 {len(self.available_links)} 个可用链接"); return len(self.available_links) > 0
 
-            # 重置连续失败计数
-            consecutive_failures = 0
+    async def browse_page(self, page: Page, url: str, duration: int) -> float:
+        if not await self.safe_goto(page, url): await asyncio.sleep(duration); return float(duration)
+        return await self.precise_browse_page(page, duration)
 
-            # 检查是否已到达底部
-            max_scroll = page_info['scrollHeight'] - page_info['clientHeight']
-            if scroll_position >= max_scroll:
-                logger.info(f"已到达页面底部，总共滚动 {scroll_count} 次")
-                break
+    def _persist_favorites_snapshot(self, status: str, applied: Optional[List[str]] = None) -> None:
+        if not self.favorites_output_dir: return
+        try:
+            d = Path(self.favorites_output_dir); d.mkdir(parents=True, exist_ok=True)
+            payload = {'status': status, 'thread': getattr(self, 'thread_identifier', None), 'assigned': self.favorites_to_apply, 'applied': applied if applied is not None else self.favorites_applied, 'timestamp': datetime.now().isoformat()}
+            (d / 'favorites_status.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception as e:
+            logger.warning(f"记录收藏夹状态失败: {e}")
 
-            # 向下滚动
-            scroll_distance = random.randint(100, 250)
-            scroll_position = min(scroll_position + scroll_distance, max_scroll)
+    async def _apply_favorites_to_page(self, page: Page) -> None:
+        if not self.favorites_to_apply: return
+        try:
+            res = await page.evaluate("(urls)=>{window.linkenSphereFavorites=window.linkenSphereFavorites||[];const added=[];urls.forEach(u=>{if(typeof u==='string'&&u&&!window.linkenSphereFavorites.includes(u)){window.linkenSphereFavorites.push(u);added.push(u);}});return {total:window.linkenSphereFavorites.length,added}}", self.favorites_to_apply)
+            self.favorites_applied = list(res.get('added') or []) if isinstance(res, dict) else list(self.favorites_to_apply)
+            msg = f"已注入 {len(self.favorites_applied)} 条收藏网址"; logger.info("⭐ "+msg)
+            if self.gui_log_callback: self.gui_log_callback("⭐ "+msg)
+            self._persist_favorites_snapshot('applied', applied=self.favorites_applied)
+        except Exception as e:
+            logger.error(f"无法注入收藏夹: {e}");
+            if self.gui_log_callback: self.gui_log_callback(f"⚠️ 收藏夹注入失败: {e}")
+            self._persist_favorites_snapshot('failed', applied=[])
 
-            # 安全执行滚动
+    async def _ensure_bookmarks_bar_visible(self, page: Page) -> None:
+        """尝试显示书签栏（Windows/Linux: Ctrl+Shift+B, macOS: Meta+Shift+B）。"""
+        try:
+            # 默认用 Ctrl+Shift+B；若失败可按需改为 Meta
+            await page.keyboard.press("Control+Shift+B")
+            await asyncio.sleep(0.2)
+        except Exception:
             try:
-                await page.evaluate(f"window.scrollTo({{top: {scroll_position}, behavior: 'smooth'}})")
-                scroll_count += 1
-            except Exception as e:
-                logger.warning(f"滚动操作失败: {e}，继续尝试")
-                # 即使滚动失败，也要更新位置，避免无限循环
+                await page.keyboard.press("Meta+Shift+B")
+                await asyncio.sleep(0.2)
+            except Exception:
                 pass
 
-            # 随机停顿，模拟真实用户行为
-            pause_time = random.uniform(0.5, 1.5)
-            await asyncio.sleep(pause_time)
-
-            # 偶尔长时间停顿，模拟阅读
-            if random.random() < 0.1:  # 10% 概率
-                reading_time = random.uniform(1.0, 3.0)
-                await asyncio.sleep(reading_time)
-
-        return True
-    
-    async def refresh_links(self, page):
+    async def _add_bookmarks_via_shortcuts(self, context, urls: List[str], per_url_wait: float = 0.6) -> int:
+        """通过快捷键把若干 URL 真正保存为浏览器书签。
+        步骤：打开新标签 -> 访问 URL -> Ctrl+D -> Enter -> 关闭标签。
+        返回成功添加数量。
         """
-        刷新链接列表：返回主页并重新获取所有可用链接（带重试机制）- 与原始文件完全一致
+        if not urls:
+            return 0
+        success = 0
+        def _norm(u: str) -> str:
+            u = (u or '').strip()
+            if not u:
+                return u
+            if u.startswith(('http://', 'https://')):
+                return u
+            # 统一补 https://
+            return f"https://{u}"
 
-        Args:
-            page: Playwright 页面对象
+        for url in urls:
+            try:
+                p = await context.new_page()
+                target = _norm(url)
+                ok = await self.safe_goto(p, target)
+                if not ok:
+                    await p.close()
+                    continue
+                await asyncio.sleep(per_url_wait)
+                # 添加书签（Win/Linux）
+                try:
+                    await p.keyboard.press("Control+D")
+                except Exception:
+                    # macOS
+                    await p.keyboard.press("Meta+D")
+                await asyncio.sleep(0.3)
+                await p.keyboard.press("Enter")
+                await asyncio.sleep(0.2)
+                success += 1
+            except Exception as e:
+                logger.warning(f"添加书签失败 {url}: {e}")
+            finally:
+                try:
+                    await p.close()
+                except Exception:
+                    pass
+        return success
 
-        Returns:
-            bool: 是否成功刷新链接
+    async def _try_extension_bookmarks(self, page: Page, urls: List[str], folder_name: Optional[str]) -> Optional[int]:
+        """尝试通过“LS Bookmark Helper”扩展添加书签。
+        机制：content.js 监听 window.postMessage，将 {type:'ADD_BOOKMARKS'} 转发给后台，后台使用 chrome.bookmarks API 落盘。
+        返回添加数量；若扩展不可用或失败，返回 None。
         """
-        logger.info("=== 开始刷新链接列表 ===")
+        if not urls:
+            return 0
+        folder = folder_name or "Auto Bookmarks"
+        try:
+            # 等待扩展响应：通过 content script 回发 __lsbmAck
+            import random
+            token = f"t{int(time.time()*1000)}_{random.randint(1000,9999)}"
+            result = await page.evaluate(
+                """
+                (payload) => new Promise((resolve) => {
+                    const token = payload.token;
+                    function onMsg(ev){
+                        try{
+                            const d = ev.data;
+                            if(d && d.__lsbmAck === true && d.token === token){
+                                window.removeEventListener('message', onMsg);
+                                resolve(d.resp || {ok:false});
+                            }
+                        }catch(e){/*noop*/}
+                    }
+                    window.addEventListener('message', onMsg);
+                    try{ window.postMessage(payload, '*'); }catch(e){}
+                    setTimeout(()=>{ try{ window.removeEventListener('message', onMsg);}catch(_){}; resolve({ok:false, timeout:true}); }, 4000);
+                })
+                """,
+                {"__lsbm": True, "type": "ADD_BOOKMARKS", "urls": urls, "folderName": folder, "token": token}
+            )
+            if isinstance(result, dict) and result.get('ok'):
+                added = int(result.get('added') or 0)
+                return added
+            return None
+        except Exception:
+            return None
 
-        # 安全返回主页
-        homepage_success = await self.safe_goto(page, self.base_url)
-        if not homepage_success:
-            logger.error("无法返回主页，链接刷新失败")
-            return False
-
-        logger.info("已返回主页")
-
-        # 清空访问记录
-        self.visited_links.clear()
-        logger.info("已清空访问记录")
-
-        # 重新获取链接（带重试）
-        async def _get_links_operation():
-            return await self.get_navigation_links(page)
-
-        self.available_links = await self.retry_operation("获取导航链接", _get_links_operation)
-
-        if self.available_links is None:
-            self.available_links = []
-            logger.error("获取链接失败，使用空链接列表")
-            return False
-
-        logger.info(f"重新获取到 {len(self.available_links)} 个可用链接")
-        return len(self.available_links) > 0
-
-    async def get_navigation_links(self, page):
+    async def _batch_add_bookmarks(self, context, urls: List[str], batch_size: int = 10, folder_name: Optional[str] = None) -> int:
+        """批量添加书签：分批打开多个标签，然后使用 Ctrl+Shift+D 一次性“为所有标签页添加书签”。
+        - 不强制等待页面加载完成，尽量使用 wait_until='commit'，无法提交也无妨。
+        - 添加后关闭新建的标签，不影响当前窗口。
+        返回成功批次数量（近似为添加的 URL 数）。
         """
-        获取页面中的导航链接（带重试机制）- 与原始文件完全一致
+        if not urls:
+            return 0
 
-        Args:
-            page: Playwright 页面对象
+        def _norm(u: str) -> str:
+            u = (u or '').strip()
+            if not u:
+                return u
+            if u.startswith(('http://', 'https://')):
+                return u
+            return f"https://{u}"
 
-        Returns:
-            list: 链接列表，失败时返回空列表
-        """
-        # 获取主导航链接
-        links = await self.safe_evaluate(
-            page,
-            """
-            () => {
-                const links = [];
-                try {
-                    // 获取主导航菜单链接
-                    const navLinks = document.querySelectorAll('nav a, .globalnav a, .ac-gn-link');
-                    navLinks.forEach(link => {
-                        if (link.href && link.href.includes('apple.com/jp/') &&
-                            !link.href.includes('#') &&
-                            link.href !== window.location.href) {
-                            links.push({
-                                url: link.href,
-                                text: link.textContent.trim()
-                            });
-                        }
-                    });
+        from datetime import datetime as _dt
+        total_added = 0
+        if not folder_name:
+            folder_name = f"Auto Bookmarks {_dt.now().strftime('%Y%m%d_%H%M%S')}"
+        urls = [_norm(u) for u in urls if u and isinstance(u, str)]
 
-                    // 获取产品页面链接
-                    const productLinks = document.querySelectorAll('.tile a, .product-tile a, .hero a');
-                    productLinks.forEach(link => {
-                        if (link.href && link.href.includes('apple.com/jp/') &&
-                            !link.href.includes('#') &&
-                            link.href !== window.location.href) {
-                            links.push({
-                                url: link.href,
-                                text: link.textContent.trim()
-                            });
-                        }
-                    });
+        # 基线：当前已有页面集合，便于后续只关闭新增的标签
+        baseline = set(context.pages)
 
-                    return links;
-                } catch (error) {
-                    console.error('获取链接时出错:', error);
-                    return [];
-                }
-            }
-            """,
-            "获取页面导航链接"
-        )
+        for i in range(0, len(urls), batch_size):
+            group = urls[i:i + batch_size]
+            new_pages: List[Page] = []
+            try:
+                # 打开一批新标签
+                for u in group:
+                    try:
+                        p = await context.new_page()
+                        new_pages.append(p)
+                        try:
+                            await p.goto(u, wait_until="commit", timeout=7000)
+                        except Exception:
+                            # 即使提交失败也不影响书签添加
+                            pass
+                    except Exception as e:
+                        logger.warning(f"打开标签失败 {u}: {e}")
 
-        if links is None:
-            logger.error("获取链接失败")
+                # 聚焦最后一个新建标签，执行“为所有标签页添加书签”
+                target_page = new_pages[-1] if new_pages else (context.pages[-1] if context.pages else None)
+                if target_page:
+                    try:
+                        await target_page.bring_to_front()
+                    except Exception:
+                        pass
+                    try:
+                        await target_page.keyboard.press("Control+Shift+D")
+                    except Exception:
+                        try:
+                            await target_page.keyboard.press("Meta+Shift+D")
+                        except Exception:
+                            pass
+                    # 输入文件夹名称并回车保存；Chrome 通常默认保存到“书签栏”
+                    await asyncio.sleep(0.35)
+                    try:
+                        await target_page.keyboard.type(folder_name)
+                    except Exception:
+                        pass
+                    try:
+                        await target_page.keyboard.press("Enter")
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.25)
+                    total_added += len(group)
+            finally:
+                # 只关闭本批新增的页面
+                for p in list(context.pages):
+                    if p not in baseline:
+                        try:
+                            await p.close()
+                        except Exception:
+                            pass
+            await asyncio.sleep(0.1)
+
+        return total_added
+
+
+    async def _connect_via_debug_ports(self, pw: Playwright, ports: List[int]) -> Tuple[Optional[Browser], Optional[int]]:
+        for port in ports:
+            try:
+                endpoint = f"http://127.0.0.1:{port}"
+                logger.info(f"尝试连接 Linken Sphere CDP: {endpoint}")
+                b = await pw.chromium.connect_over_cdp(endpoint)
+                logger.info(f"已连接到 CDP 端口 {port}")
+                return b, port
+            except Exception as e:
+                logger.warning(f"连接 {port} 失败: {e}")
+        return None, None
+
+    async def connect_to_running_session(self, pw: Playwright) -> Tuple[Optional[Browser], Optional[int]]:
+        if not self.allocated_debug_port:
+            logger.error("未指定调试端口（allocated_debug_port）")
+            return None, None
+        return await self._connect_via_debug_ports(pw, [self.allocated_debug_port])
+
+    def get_linken_sphere_profiles(self) -> List[Dict[str, Any]]:
+        try:
+            r = requests.get(f"http://127.0.0.1:40080/profiles", timeout=3); return r.json() if r.ok else []
+        except Exception:
             return []
 
-        # 去重并过滤屏蔽的链接
-        unique_links = []
-        seen_urls = set()
-        for link in links:
-            if link['url'] not in seen_urls:
-                unique_links.append(link)
-                seen_urls.add(link['url'])
-
-        # 使用屏蔽URL过滤器
-        filtered_links = filter_links(unique_links)
-
-        logger.info(f"找到 {len(unique_links)} 个唯一链接，过滤后剩余 {len(filtered_links)} 个")
-        return filtered_links
-    
-    async def browse_page(self, page, url, duration):
-        """
-        精确浏览指定页面（带重试机制）- 与原始文件完全一致
-
-        Args:
-            page: Playwright 页面对象
-            url (str): 目标URL
-            duration (int): 浏览时间（秒）
-
-        Returns:
-            float: 实际浏览时间，失败时返回duration
-        """
-        logger.info(f"准备浏览页面: {url}")
-
-        # 安全导航到页面
-        navigation_success = await self.safe_goto(page, url)
-        if not navigation_success:
-            logger.error(f"导航到页面失败: {url}")
-            # 即使导航失败，也要等待指定时间，保持时间一致性
-            logger.info(f"导航失败，但仍等待 {duration} 秒保持时间一致性")
-            await asyncio.sleep(duration)
-            return duration
-
-        logger.info(f"成功导航到页面: {url}")
-
-        # 精确浏览页面
+    def start_linken_sphere_session(self, profile_uuid: str, debug_port: int) -> Optional[Dict[str, Any]]:
         try:
-            actual_duration = await self.precise_browse_page(page, duration)
-            return actual_duration
-        except Exception as e:
-            logger.error(f"浏览页面时出错: {e}")
-            # 即使浏览失败，也要等待指定时间，保持时间一致性
-            logger.info(f"浏览失败，但仍等待 {duration} 秒保持时间一致性")
-            await asyncio.sleep(duration)
-            return duration
-    
-    async def run(self):
-        """
-        运行双层循环浏览流程 - 与原始文件完全一致
-        """
-        total_pages = self.major_cycles * self.minor_cycles_per_major
+            r = requests.post(f"http://127.0.0.1:40080/profiles/start", json={"uuid": profile_uuid, "debug_port": debug_port}, timeout=5); return r.json() if r.ok else None
+        except Exception:
+            return None
 
-        logger.info("开始启动浏览器...")
-        logger.info(f"浏览时长: {self.browse_duration}秒/页面")
-        logger.info(f"大循环次数: {self.major_cycles}")
-        logger.info(f"每个大循环包含: {self.minor_cycles_per_major} 次页面访问")
-        logger.info(f"总页面访问次数: {total_pages}")
-
-        # 1. 获取 Linken Sphere 配置文件
-        profiles = self.get_linken_sphere_profiles()
-        if not profiles:
-            logger.error("❌ 无法获取 Linken Sphere 配置文件")
-            return False
-
-        # 选择配置文件：如果指定了profile_uuid则使用指定的，否则使用第一个
-        if self.profile_uuid:
-            # 查找指定的配置文件
-            profile = None
-            for p in profiles:
-                if p.get('uuid') == self.profile_uuid:
-                    profile = p
-                    break
-
-            if not profile:
-                logger.error(f"❌ 找不到指定的配置文件: {self.profile_uuid}")
-                logger.info("可用的配置文件:")
-                for p in profiles:
-                    logger.info(f"  - {p.get('name')} ({p.get('uuid')})")
-                return False
-        else:
-            # 使用第一个可用的配置文件
-            profile = profiles[0]
-
-        profile_uuid = profile.get('uuid')
-        profile_name = profile.get('name')
-
-        logger.info(f"使用 Linken Sphere 配置文件: {profile_name} ({profile_uuid})")
-
-        # 2. 启动 Linken Sphere 会话
-        self.session_data = self.start_linken_sphere_session(profile_uuid)
-        if not self.session_data:
-            logger.error("❌ 无法启动 Linken Sphere 会话")
-            logger.error("请检查 Linken Sphere 是否正在运行并且 API 可用")
-            return False
-
-        debug_port = self.session_data.get('debug_port', 12345)
-
-        # 3. 连接到 Linken Sphere 浏览器
-        playwright, browser = await self.connect_to_linken_sphere_browser(debug_port)
-        if not browser:
-            logger.error("❌ 无法连接到 Linken Sphere 浏览器")
-            logger.error("程序退出。请确保:")
-            logger.error("1. Linken Sphere 正在运行")
-            logger.error("2. 浏览器会话已启动")
-            logger.error("3. 远程调试端口已启用")
-            return False
-
+    async def run(self) -> bool:
+        total = self.major_cycles * self.minor_cycles_per_major
+        logger.info(f"总页面访问次数: {total}，使用现有会话: {self.use_existing_session}")
+        pw: Optional[Playwright] = None; browser: Optional[Browser] = None
         try:
-            # 获取或创建页面 - 与原始文件的 context 创建方式一致
-            contexts = browser.contexts
-            if contexts:
-                context = contexts[0]
-                pages = context.pages
-                if pages:
-                    page = pages[0]
-                else:
-                    page = await context.new_page()
+            pw = await async_playwright().start()
+            if self.use_existing_session:
+                browser, _ = await self.connect_to_running_session(pw)
             else:
-                context = await browser.new_context(
-                    viewport={"width": 1920, "height": 1080},
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                )
-                page = await context.new_page()
-
-            # 外层循环：大循环 - 与原始文件完全一致
-            for major_cycle in range(self.major_cycles):
-                # 检查停止信号
-                if self.stop_event and self.stop_event.is_set():
-                    logger.info("收到停止信号，退出浏览循环")
-                    if self.gui_log_callback:
-                        self.gui_log_callback("🛑 收到停止信号，正在退出...")
-                    break
-
-                self.current_major_cycle = major_cycle + 1
-                logger.info(f"=== 大循环 {self.current_major_cycle}/{self.major_cycles} 开始 ===")
-
-                # 刷新链接列表
-                links_available = await self.refresh_links(page)
-                if not links_available:
-                    logger.error("无法获取可用链接，跳过此大循环")
-                    continue
-
-                # 内层循环：8次页面访问
-                for minor_cycle in range(self.minor_cycles_per_major):
-                    # 检查停止信号
-                    if self.stop_event and self.stop_event.is_set():
-                        logger.info("收到停止信号，退出浏览循环")
-                        if self.gui_log_callback:
-                            self.gui_log_callback("🛑 收到停止信号，正在退出...")
-                        break
-
-                    # 检查暂停信号
-                    if self.pause_event and not self.pause_event.is_set():
-                        if self.thread_info:
-                            self.thread_info['status'] = 'paused'
-                        if self.gui_log_callback:
-                            self.gui_log_callback("⏸️ 已暂停，等待恢复信号...")
-                        if self.gui_update_callback:
-                            self.gui_update_callback()
-
-                        # 等待恢复信号
-                        while self.pause_event and not self.pause_event.is_set():
-                            if self.stop_event and self.stop_event.is_set():
-                                logger.info("在暂停中收到停止信号")
-                                if self.gui_log_callback:
-                                    self.gui_log_callback("🛑 在暂停中收到停止信号")
-                                return True
-                            await asyncio.sleep(0.5)
-
-                        if self.thread_info:
-                            self.thread_info['status'] = 'running'
-                        if self.gui_log_callback:
-                            self.gui_log_callback("▶️ 已恢复运行")
-                        if self.gui_update_callback:
-                            self.gui_update_callback()
-
-                    self.current_minor_cycle = minor_cycle + 1
-                    page_number = major_cycle * self.minor_cycles_per_major + minor_cycle + 1
-
-                    logger.info(f"--- 大循环 {self.current_major_cycle}, 小循环 {self.current_minor_cycle}/8 (总第 {page_number}/{total_pages} 页) ---")
-                    if self.gui_log_callback:
-                        self.gui_log_callback(f"📄 正在浏览第 {page_number}/{total_pages} 页")
-
-                    # 随机选择链接
-                    if self.available_links:
-                        selected_link = random.choice(self.available_links)
-                        logger.info(f"随机选择链接: {selected_link['text']} ({selected_link['url']})")
-
-                        # 浏览页面
-                        actual_duration = await self.browse_page(
-                            page, selected_link['url'], self.browse_duration
-                        )
-
-                        logger.info(f"页面浏览完成，实际耗时: {actual_duration:.2f}秒")
+                profs = self.get_linken_sphere_profiles()
+                if profs:
+                    p = None
+                    if self.profile_uuid:
+                        for it in profs:
+                            if it.get('uuid') == self.profile_uuid: p = it; break
                     else:
-                        logger.warning("没有可用链接，浏览主页")
+                        p = profs[0]
+                    if p:
+                        dp = self.allocated_debug_port or 12345
+                        self.session_data = self.start_linken_sphere_session(p.get('uuid',''), dp) or {}
+                        browser, _ = await self._connect_via_debug_ports(pw, [dp])
+            if not browser:
+                logger.error("未能连接到 Linken Sphere，已禁止回退到本地浏览器。任务终止。")
+                return False
+            ctx = browser.contexts[0] if browser.contexts else await browser.new_context(viewport={"width":1920,"height":1080})
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+
+            # 仅通过扩展方式添加书签
+            if self.favorites_to_apply:
+                added = await self._try_extension_bookmarks(page, self.favorites_to_apply, self.bookmarks_folder_name)
+                if added and added > 0:
+                    logger.info(f"✅ 已添加 {added} 个书签到浏览器（扩展）")
+                    if self.gui_log_callback:
+                        self.gui_log_callback(f"✅ 已添加 {added} 个书签到浏览器（扩展）")
+                else:
+                    logger.error("❌ 书签扩展未响应或失败，未添加书签")
+            for M in range(self.major_cycles):
+                if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)():
+                    if self.gui_log_callback: self.gui_log_callback("🛑 收到停止信号，正在退出..."); break
+                self.current_major_cycle = M+1
+                ok = await self.refresh_links(page); await self._apply_favorites_to_page(page)
+                if not ok: continue
+                for m in range(self.minor_cycles_per_major):
+                    if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)(): break
+                    if self.pause_event and not self.pause_event.is_set():
+                        if self.thread_info is not None: self.thread_info['status']='paused'
+                        if self.gui_log_callback: self.gui_log_callback("⏸️ 已暂停，等待恢复信号...")
+                        if self.gui_update_callback: self.gui_update_callback()
+                        while self.pause_event and not self.pause_event.is_set():
+                            if self.stop_event and getattr(self.stop_event, 'is_set', lambda: False)(): return True
+                            await asyncio.sleep(0.5)
+                        if self.thread_info is not None: self.thread_info['status']='running'
+                        if self.gui_log_callback: self.gui_log_callback("▶️ 已恢复运行")
+                        if self.gui_update_callback: self.gui_update_callback()
+                    self.current_minor_cycle = m+1
+                    n = M*self.minor_cycles_per_major + m + 1
+                    if self.gui_log_callback: self.gui_log_callback(f"📄 正在浏览第 {n}/{total} 页")
+                    cand = [l for l in self.available_links if l['url'] not in self.visited_links]
+                    if hasattr(self, 'should_skip_url') and callable(getattr(self, 'should_skip_url')):
+                        cand = [l for l in cand if not self.should_skip_url(l.get('url',''))]
+                    if not cand:
+                        self.visited_links.clear(); cand = self.available_links[:]
+                        if hasattr(self, 'should_skip_url') and callable(getattr(self, 'should_skip_url')):
+                            cand = [l for l in cand if not self.should_skip_url(l.get('url',''))]
+                    if cand:
+                        ln = random.choice(cand); self.visited_links.add(ln['url'])
+                        await self.browse_page(page, ln['url'], self.browse_duration)
+                    else:
                         await self.browse_page(page, self.base_url, self.browse_duration)
-
-                # 如果收到停止信号，跳出外层循环
-                if self.stop_event and self.stop_event.is_set():
-                    break
-
-                logger.info(f"=== 大循环 {self.current_major_cycle}/{self.major_cycles} 完成 ===")
-
-            logger.info("🎉 所有浏览循环完成！")
-
-            # 输出重试统计信息 - 与原始文件完全一致
-            logger.info("=" * 50)
-            logger.info("📊 重试机制统计报告")
-            logger.info("=" * 50)
-            logger.info(f"总重试次数: {self.retry_stats['total_retries']}")
-            logger.info(f"成功重试次数: {self.retry_stats['successful_retries']}")
-            logger.info(f"失败操作次数: {self.retry_stats['failed_operations']}")
-
-            if self.retry_stats['total_retries'] > 0:
-                success_rate = (self.retry_stats['successful_retries'] / self.retry_stats['total_retries']) * 100
-                logger.info(f"重试成功率: {success_rate:.1f}%")
-            else:
-                logger.info("重试成功率: 100% (无需重试)")
-
-            logger.info("=" * 50)
+            logger.info("🎉 所有浏览循环完成！"); self._persist_favorites_snapshot('completed', applied=self.favorites_applied)
+            logger.info(f"📊 重试统计：total={self.retry_stats['total_retries']}, ok={self.retry_stats['successful_retries']}, failed={self.retry_stats['failed_operations']}")
             return True
-
         except Exception as e:
-            logger.error(f"浏览过程中出错: {e}")
-            logger.info("程序异常结束，输出重试统计:")
-            logger.info(f"总重试次数: {self.retry_stats['total_retries']}")
-            logger.info(f"失败操作次数: {self.retry_stats['failed_operations']}")
-            return False
-
+            logger.error(f"运行出错: {e}"); self._persist_favorites_snapshot('error', applied=self.favorites_applied); return False
         finally:
-            if browser:
-                await browser.close()
-            if playwright:
-                await playwright.stop()
-    
-async def main():
-    """主函数"""
+            try:
+                if browser: await browser.close()
+            finally:
+                if pw: await pw.stop()
+
+
+async def main() -> bool:
     print("🍎 Linken Sphere + Apple Japan 自动化浏览器")
-    print("=" * 60)
-    print("功能特点:")
-    print("✅ Linken Sphere 指纹保护")
-    print("✅ 完全复制原始浏览逻辑")
-    print("✅ Apple Japan 网站自动化浏览")
-    print("✅ 双层循环结构 (3大循环 × 8小循环)")
-    print("✅ 智能重试机制")
-    print("✅ 详细日志记录")
-    print("=" * 60)
+    browser = LinkenSphereAppleBrowser(browse_duration=60, major_cycles=3, max_retries=3, retry_delay=5)
+    ok = await browser.run()
+    if not ok: print("❌ 自动化浏览失败，请检查 Linken Sphere 或查看日志")
+    return ok
 
-    # 创建浏览器实例
-    browser = LinkenSphereAppleBrowser(
-        browse_duration=60,  # 每页60秒
-        major_cycles=3,      # 3个大循环
-        max_retries=3,       # 最大重试3次
-        retry_delay=5        # 重试间隔5秒
-    )
-
-    # 运行自动化
-    success = await browser.run()
-
-    if success:
-        print("\n🎉 自动化浏览完成！")
-    else:
-        print("\n❌ 自动化浏览失败")
-        print("请检查 Linken Sphere 设置和连接")
-
-    return success
 
 if __name__ == "__main__":
     asyncio.run(main())
